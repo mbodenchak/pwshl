@@ -214,6 +214,55 @@ function Get-ProposedDocumentFilename {
     return "$IndexNo - $safeDate $safeTitle.pdf"
 }
 
+function Export-PdfPageRange {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$SourcePdf,
+
+        [Parameter(Mandatory = $true)]
+        [int]$StartPage,
+
+        [Parameter(Mandatory = $true)]
+        [int]$EndPage,
+
+        [Parameter(Mandatory = $true)]
+        [string]$OutputPdf
+    )
+
+    if ($StartPage -gt $EndPage) {
+        throw "Invalid page range: $StartPage-$EndPage"
+    }
+
+    $range = "$StartPage-$EndPage"
+    $output = & qpdf --warning-exit-0 $SourcePdf --pages $SourcePdf $range -- $OutputPdf 2>&1
+
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to export page range $range from $SourcePdf to $OutputPdf. qpdf output: $output"
+    }
+}
+
+function Get-IndexPdfFromBinder {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$BinderPdf,
+
+        [Parameter(Mandatory = $true)]
+        [int]$FirstTabPage,
+
+        [Parameter(Mandatory = $true)]
+        [string]$OutputPdf
+    )
+
+    $indexEndPage = $FirstTabPage - 1
+
+    if ($indexEndPage -lt 1) {
+        throw "Could not determine index pages. First tab page was $FirstTabPage."
+    }
+
+    Export-PdfPageRange -SourcePdf $BinderPdf -StartPage 1 -EndPage $indexEndPage -OutputPdf $OutputPdf
+    return $OutputPdf
+}
+
 function Parse-IndexRows {
     param(
         [Parameter(Mandatory = $true)]
@@ -223,8 +272,48 @@ function Parse-IndexRows {
         [int]$PadWidth
     )
 
-    Write-Info "Parse-IndexRows is not implemented yet."
-    return @()
+    $output = & pdftotext -layout $IndexPdfPath - 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to extract index text from $IndexPdfPath. pdftotext output: $output"
+    }
+
+    $text = ($output | Out-String)
+    $lines = $text -split "(`r`n|`n|`r)"
+
+    $rows = @()
+
+    foreach ($rawLine in $lines) {
+        $line = ($rawLine -replace '\s+', ' ').Trim()
+
+        if ([string]::IsNullOrWhiteSpace($line)) {
+            continue
+        }
+
+        # Skip obvious non-row header lines
+        if ($line -match '^(Date compiled|CLIENT NAME|MATTER NAME|BINDER NAME)$') {
+            continue
+        }
+
+        # Match real rows like:
+        # 1. Assessment Plan – unsigned 09/01/2024
+        # 4. IEP – Initial – signed w consent 10/14/2024 10/12/2024
+        if ($line -match '^(\d+)\.\s+(.*?)\s+((0[1-9]|1[0-2])/(0[1-9]|[12]\d|3[01])/\d{4}|\d{4}\s*-\s*\d{4}|\d{4}|Undated)\s*$') {
+            $num = [int]$matches[1]
+            $title = ($matches[2] -replace '\s+', ' ').Trim()
+            $dateText = $matches[3].Trim()
+
+            # Ignore placeholder rows that somehow match but have no title
+            if (-not [string]::IsNullOrWhiteSpace($title)) {
+                $rows += [pscustomobject]@{
+                    index_no  = Convert-ToPaddedIndexNumber -Number $num -Width $PadWidth
+                    title     = $title
+                    date_text = $dateText
+                }
+            }
+        }
+    }
+
+    return @($rows)
 }
 
 function Show-AnalyzeReport {
@@ -235,14 +324,22 @@ function Show-AnalyzeReport {
         [Parameter(Mandatory = $true)]
         [int]$PageCount,
 
-        [Parameter(Mandatory = $true)]
+        [AllowNull()]
         [AllowEmptyCollection()]
-        [array]$TabPages,
+        [array]$TabPages = @(),
 
-        [Parameter(Mandatory = $true)]
+        [AllowNull()]
         [AllowEmptyCollection()]
-        [array]$IndexRows
+        [array]$IndexRows = @()
     )
+
+    if ($null -eq $TabPages) {
+        $TabPages = @()
+    }
+
+    if ($null -eq $IndexRows) {
+        $IndexRows = @()
+    }
 
     Write-Host ""
     Write-Host "Analyzing $PdfPath"
@@ -300,7 +397,7 @@ function Show-AnalyzeReport {
         Write-Host "  no tabs detected"
     }
     elseif ($IndexRows.Count -eq 0) {
-        Write-Host "  index parsing not implemented yet"
+        Write-Host "  no index rows parsed"
     }
     elseif ($TabPages.Count -ne $IndexRows.Count) {
         Write-Host "  tab count does not match parsed index row count"
@@ -331,7 +428,7 @@ function Invoke-Analyze {
     $pageTexts = Get-PdfTextPerPage -PdfPath $PdfPath -PageCount $pageCount
 
     Write-Info "Detecting tabs"
-    $tabPages = Get-TabPages -PageTextObjects $pageTexts
+    $tabPages = @(Get-TabPages -PageTextObjects $pageTexts)
 
     if ($tabPages.Count -eq 0) {
         Write-WarnMsg "No tab pages were detected."
@@ -344,12 +441,22 @@ function Invoke-Analyze {
 
     $firstTabPage = ($tabPages | Sort-Object PageNumber | Select-Object -First 1).PageNumber
     Write-Info "First tab detected on page $firstTabPage"
-    Write-Info "Index extraction and parsing are not wired in yet"
 
-    $indexRows = @()
+    $parentDir = Split-Path -Parent $PdfPath
+    if ([string]::IsNullOrWhiteSpace($parentDir)) {
+        $parentDir = (Get-Location).Path
+    }
+
+    $indexPdfPath = Join-Path $parentDir "index.extracted.pdf"
+
+    Write-Info "Extracting index pages"
+    Get-IndexPdfFromBinder -BinderPdf $PdfPath -FirstTabPage $firstTabPage -OutputPdf $indexPdfPath | Out-Null
+
+    Write-Info "Parsing index rows"
+    $indexRows = @(Parse-IndexRows -IndexPdfPath $indexPdfPath -PadWidth $padWidth)
 
     if ($WriteCsv) {
-        $csvPath = Join-Path (Split-Path -Parent $PdfPath) "manifest.csv"
+        $csvPath = Join-Path $parentDir "manifest.csv"
         $indexRows | Export-Csv -LiteralPath $csvPath -NoTypeInformation
         Write-Info "Wrote CSV to $csvPath"
     }
