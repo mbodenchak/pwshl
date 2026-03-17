@@ -571,14 +571,232 @@ function Invoke-Deconstruct {
     Write-Host ""
 }
 
+
+function Get-NumericIndexValue {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$IndexNo
+    )
+
+    $clean = $IndexNo.Trim()
+    if ($clean -notmatch '^\d+$') {
+        throw "Invalid index_no value: '$IndexNo'"
+    }
+
+    return [int]$clean
+}
+
+function Get-ManifestRowsFromCsv {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ManifestPath
+    )
+
+    Test-FileExists -Path $ManifestPath
+
+    $rows = @(Import-Csv -LiteralPath $ManifestPath)
+
+    foreach ($row in $rows) {
+        if ([string]::IsNullOrWhiteSpace($row.index_no)) {
+            throw "manifest.csv contains a row with missing index_no."
+        }
+        if ([string]::IsNullOrWhiteSpace($row.title)) {
+            throw "manifest.csv contains a row with missing title for index_no '$($row.index_no)'."
+        }
+        if ([string]::IsNullOrWhiteSpace($row.date_text)) {
+            throw "manifest.csv contains a row with missing date_text for index_no '$($row.index_no)'."
+        }
+    }
+
+    $sorted = @(
+        $rows | Sort-Object @{ Expression = { Get-NumericIndexValue -IndexNo $_.index_no } }
+    )
+
+    return $sorted
+}
+
+function Get-ExpectedDocumentPath {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ProjectPath,
+
+        [Parameter(Mandatory = $true)]
+        [pscustomobject]$Row
+    )
+
+    $fileName = Get-ProposedDocumentFilename -IndexNo $Row.index_no -Title $Row.title -DateText $Row.date_text
+    return (Join-Path $ProjectPath $fileName)
+}
+
+function Get-TabPathForIndex {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ProjectPath,
+
+        [Parameter(Mandatory = $true)]
+        [string]$IndexNo
+    )
+
+    return (Join-Path $ProjectPath ("tab{0}.pdf" -f $IndexNo))
+}
+
+function Get-UnmatchedTabObjects {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ProjectPath,
+
+        [Parameter(Mandatory = $true)]
+        [array]$ManifestRows
+    )
+
+    $manifestIndexSet = @{}
+    foreach ($row in $ManifestRows) {
+        $manifestIndexSet[$row.index_no] = $true
+    }
+
+    $tabFiles = @(Get-ChildItem -LiteralPath $ProjectPath -Filter "tab*.pdf" -File)
+
+    $results = @()
+
+    foreach ($tabFile in $tabFiles) {
+        if ($tabFile.Name -match '^tab(\d+)\.pdf$') {
+            $indexNo = $matches[1]
+
+            if (-not $manifestIndexSet.ContainsKey($indexNo)) {
+                $docPath = Join-Path $ProjectPath ("{0} - unmatched.pdf" -f $indexNo)
+
+                $results += [pscustomobject]@{
+                    index_no = $indexNo
+                    tab_path  = $tabFile.FullName
+                    doc_path  = $docPath
+                }
+            }
+        }
+    }
+
+    $sorted = @(
+        $results | Sort-Object @{ Expression = { Get-NumericIndexValue -IndexNo $_.index_no } }
+    )
+
+    return $sorted
+}
+
+function Join-PdfFiles {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string[]]$InputFiles,
+
+        [Parameter(Mandatory = $true)]
+        [string]$OutputPdf
+    )
+
+    if ($InputFiles.Count -eq 0) {
+        throw "No input PDFs were provided for merge."
+    }
+
+    foreach ($file in $InputFiles) {
+        if (-not (Test-Path -LiteralPath $file)) {
+            throw "Cannot merge missing PDF: $file"
+        }
+    }
+
+    $args = @("--warning-exit-0", "--empty", "--pages")
+    $args += $InputFiles
+    $args += @("--", $OutputPdf)
+
+    $output = & qpdf @args 2>&1
+
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to merge PDFs into $OutputPdf. qpdf output: $output"
+    }
+}
+
+
 function Invoke-Build {
     param(
         [Parameter(Mandatory = $true)]
         [string]$ProjectPath
     )
 
-    throw "Build mode is not implemented yet."
+    if (-not (Test-Path -LiteralPath $ProjectPath)) {
+        throw "Project path does not exist: $ProjectPath"
+    }
+
+    Test-ExternalTool -ToolName "qpdf"
+
+    $manifestPath = Join-Path $ProjectPath "manifest.csv"
+    $indexPdfPath = Join-Path $ProjectPath "index.pdf"
+    $outputBinderPath = Join-Path $ProjectPath "binder.rebuilt.pdf"
+
+    Test-FileExists -Path $manifestPath
+    Test-FileExists -Path $indexPdfPath
+
+    Write-Info "Reading manifest.csv"
+    $manifestRows = @(Get-ManifestRowsFromCsv -ManifestPath $manifestPath)
+
+    if ($manifestRows.Count -eq 0) {
+        throw "manifest.csv contains no usable rows."
+    }
+
+    $mergeList = @()
+    $mergeList += $indexPdfPath
+
+    Write-Info "Adding matched tab and exhibit PDFs from manifest"
+
+    foreach ($row in $manifestRows) {
+        $tabPath = Get-TabPathForIndex -ProjectPath $ProjectPath -IndexNo $row.index_no
+        $docPath = Get-ExpectedDocumentPath -ProjectPath $ProjectPath -Row $row
+
+        if (-not (Test-Path -LiteralPath $tabPath)) {
+            throw "Missing tab PDF for index_no '$($row.index_no)': $tabPath"
+        }
+
+        if (-not (Test-Path -LiteralPath $docPath)) {
+            throw "Missing exhibit PDF for index_no '$($row.index_no)': $docPath"
+        }
+
+        $mergeList += $tabPath
+        $mergeList += $docPath
+    }
+
+    $unmatchedTabs = @(Get-UnmatchedTabObjects -ProjectPath $ProjectPath -ManifestRows $manifestRows)
+
+    if ($unmatchedTabs.Count -gt 0) {
+        Write-WarnMsg "Found unmatched tab PDFs not represented in manifest.csv. They will be appended in numeric order."
+
+        foreach ($item in $unmatchedTabs) {
+            if (-not (Test-Path -LiteralPath $item.tab_path)) {
+                throw "Missing unmatched tab PDF: $($item.tab_path)"
+            }
+
+            if (-not (Test-Path -LiteralPath $item.doc_path)) {
+                throw "Missing unmatched exhibit PDF for tab $($item.index_no): $($item.doc_path)"
+            }
+
+            $mergeList += $item.tab_path
+            $mergeList += $item.doc_path
+        }
+    }
+
+    Write-Info "Merging rebuilt binder"
+    Join-PdfFiles -InputFiles $mergeList -OutputPdf $outputBinderPath
+
+    Write-Host ""
+    Write-Host "Build complete."
+    Write-Host "Rebuilt binder: $outputBinderPath"
+    Write-Host ""
 }
+
+
+
+
+
+
+
+
+
+
+
 
 try {
     switch ($Command) {
