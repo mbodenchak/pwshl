@@ -156,10 +156,19 @@ function Convert-ToSafeFilenameFragment {
     )
 
     $safe = $Text
+
+    # Normalize unicode dashes to plain hyphen
+    $safe = $safe -replace '[\u2012\u2013\u2014\u2015]', '-'
+
+    # Replace Windows-invalid or awkward path characters
     $safe = $safe -replace '[\\/]+', ' - '
     $safe = $safe -replace ':', '.'
     $safe = $safe -replace '[\*\?"<>\|]', ''
+
+    # Collapse whitespace and repeated separator spacing
+    $safe = $safe -replace '\s*-\s*', ' - '
     $safe = $safe -replace '\s+', ' '
+
     $safe = $safe.Trim()
     $safe = $safe.TrimEnd('.')
 
@@ -289,20 +298,15 @@ function Parse-IndexRows {
             continue
         }
 
-        # Skip obvious non-row header lines
         if ($line -match '^(Date compiled|CLIENT NAME|MATTER NAME|BINDER NAME)$') {
             continue
         }
 
-        # Match real rows like:
-        # 1. Assessment Plan – unsigned 09/01/2024
-        # 4. IEP – Initial – signed w consent 10/14/2024 10/12/2024
         if ($line -match '^(\d+)\.\s+(.*?)\s+((0[1-9]|1[0-2])/(0[1-9]|[12]\d|3[01])/\d{4}|\d{4}\s*-\s*\d{4}|\d{4}|Undated)\s*$') {
             $num = [int]$matches[1]
             $title = ($matches[2] -replace '\s+', ' ').Trim()
             $dateText = $matches[3].Trim()
 
-            # Ignore placeholder rows that somehow match but have no title
             if (-not [string]::IsNullOrWhiteSpace($title)) {
                 $rows += [pscustomobject]@{
                     index_no  = Convert-ToPaddedIndexNumber -Number $num -Width $PadWidth
@@ -470,7 +474,101 @@ function Invoke-Deconstruct {
         [string]$PdfPath
     )
 
-    throw "Deconstruct mode is not implemented yet."
+    Test-FileExists -Path $PdfPath
+    Test-ExternalTool -ToolName "qpdf"
+    Test-ExternalTool -ToolName "pdftotext"
+
+    Write-Info "Getting page count"
+    $pageCount = Get-PdfPageCount -PdfPath $PdfPath
+
+    Write-Info "Extracting page text"
+    $pageTexts = Get-PdfTextPerPage -PdfPath $PdfPath -PageCount $pageCount
+
+    Write-Info "Detecting tabs"
+    $tabPages = @(Get-TabPages -PageTextObjects $pageTexts)
+
+    if ($tabPages.Count -eq 0) {
+        throw "No tab pages were detected."
+    }
+
+    $maxTab = ($tabPages | Measure-Object -Property TabNumber -Maximum).Maximum
+    $padWidth = Get-ZeroPadWidth -MaxNumber $maxTab
+
+    $firstTabPage = ($tabPages | Sort-Object PageNumber | Select-Object -First 1).PageNumber
+
+    $parentDir = Split-Path -Parent $PdfPath
+    if ([string]::IsNullOrWhiteSpace($parentDir)) {
+        $parentDir = (Get-Location).Path
+    }
+
+    $binderBaseName = [System.IO.Path]::GetFileNameWithoutExtension($PdfPath)
+    $outputDir = Join-Path $parentDir ($binderBaseName + "_output")
+
+    if (-not (Test-Path -LiteralPath $outputDir)) {
+        New-Item -ItemType Directory -Path $outputDir | Out-Null
+    }
+
+    $indexPdfPath = Join-Path $outputDir "index.pdf"
+
+    Write-Info "Extracting index.pdf"
+    Get-IndexPdfFromBinder -BinderPdf $PdfPath -FirstTabPage $firstTabPage -OutputPdf $indexPdfPath | Out-Null
+
+    Write-Info "Parsing index rows"
+    $indexRows = @(Parse-IndexRows -IndexPdfPath $indexPdfPath -PadWidth $padWidth)
+
+    $rowMap = @{}
+    foreach ($row in $indexRows) {
+        $rowMap[$row.index_no] = $row
+    }
+
+    Write-Info "Writing manifest.csv"
+    $manifestPath = Join-Path $outputDir "manifest.csv"
+    $indexRows | Export-Csv -LiteralPath $manifestPath -NoTypeInformation
+
+    $sortedTabs = @($tabPages | Sort-Object PageNumber)
+
+    for ($i = 0; $i -lt $sortedTabs.Count; $i++) {
+        $tab = $sortedTabs[$i]
+        $tabNumberRaw = $tab.TabNumber
+        $tabIndexNo = Convert-ToPaddedIndexNumber -Number $tabNumberRaw -Width $padWidth
+
+        $tabOutputPath = Join-Path $outputDir ("tab{0}.pdf" -f $tabIndexNo)
+        Write-Info "Extracting $([System.IO.Path]::GetFileName($tabOutputPath))"
+        Export-PdfPageRange -SourcePdf $PdfPath -StartPage $tab.PageNumber -EndPage $tab.PageNumber -OutputPdf $tabOutputPath
+
+        $exhibitStartPage = $tab.PageNumber + 1
+
+        if ($i -lt ($sortedTabs.Count - 1)) {
+            $nextTab = $sortedTabs[$i + 1]
+            $exhibitEndPage = $nextTab.PageNumber - 1
+        }
+        else {
+            $exhibitEndPage = $pageCount
+        }
+
+        if ($exhibitStartPage -gt $exhibitEndPage) {
+            Write-WarnMsg "TAB $tabNumberRaw has no exhibit pages after it."
+            continue
+        }
+
+        if ($rowMap.ContainsKey($tabIndexNo)) {
+            $row = $rowMap[$tabIndexNo]
+            $docFileName = Get-ProposedDocumentFilename -IndexNo $row.index_no -Title $row.title -DateText $row.date_text
+        }
+        else {
+            $docFileName = "{0} - unmatched.pdf" -f $tabIndexNo
+            Write-WarnMsg "TAB $tabNumberRaw has no matching populated index row. Using fallback filename '$docFileName'."
+        }
+
+        $docOutputPath = Join-Path $outputDir $docFileName
+        Write-Info "Extracting $docFileName"
+        Export-PdfPageRange -SourcePdf $PdfPath -StartPage $exhibitStartPage -EndPage $exhibitEndPage -OutputPdf $docOutputPath
+    }
+
+    Write-Host ""
+    Write-Host "Deconstruction complete."
+    Write-Host "Output folder: $outputDir"
+    Write-Host ""
 }
 
 function Invoke-Build {
